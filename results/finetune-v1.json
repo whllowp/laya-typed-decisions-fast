@@ -1,0 +1,21 @@
+﻿{
+    "run":  "finetune-v1",
+    "held_out_rows":  40,
+    "accuracy_after":  0.76,
+    "final_loss":  0.9383,
+    "base":  "laya-typed-decisions",
+    "ece_before":  0.5612,
+    "batch_size":  16,
+    "delta":  0.005,
+    "decisions":  200,
+    "ece_after":  0.5632,
+    "lr":  0.0002,
+    "rows":  300,
+    "seconds":  20,
+    "data":  "all-train.parquet",
+    "epochs":  2,
+    "items":  1500,
+    "trainable_parameters":  26512131,
+    "freeze_encoder":  true,
+    "accuracy_before":  0.755
+}

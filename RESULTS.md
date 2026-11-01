@@ -59,13 +59,31 @@ same failure occurs at every thread and batch setting. The remaining int8 route 
 Also measured and rejected: `dtype=bf16` on CPU fails with a float/bfloat16 mismatch inside the
 encoder (LayerNorm stays float32), so it is not a free memory halving on this architecture.
 
+### 4. Simplified fine-tuning — works, and it is honest about the size of the win
+
+`finetune/train.py` trains the decision head only (26.5 M of 421 M parameters) with a single
+cross-entropy loss against the gold distribution, saves a normal checkpoint, and measures the
+held-out delta through the same engine:
+
+```
+rows=300 items=1500 skipped=0 max_len=1024
+epoch 1/2  loss=0.9391  (10.1s)     # laptop GPU, frozen encoder
+epoch 2/2  loss=0.9383  (20.0s)
+held-out: accuracy 0.755 -> 0.760  (+0.005), ECE 0.5612 -> 0.5632
+```
+
+The loss plateaus after the first epoch and the accuracy moves by half a point. That is the
+correct reading: the head was re-fitted, the encoder's knowledge was not extended. A 20-second
+in-domain head fine-tune is a real feature (it is one command, and it works from feedback JSONL
+too), but it is not a route to +30% accuracy.
+
 ## Target tracking (objective item 4)
 
 Targets are relative to iteration 0, measured on the same 40-row subset.
 
 | dimension | target | current | status |
 |---|---|---|---|
-| accuracy | **+30%** (0.744 → ≥0.967) | 0.744 | **not reachable by calibration or exact inference.** A 0.967 argmax score on this benchmark exceeds the teacher self-agreement ceiling (0.735) and the published SOTA (0.766). Reaching even +10% needs a real training run; the honest path is fine-tuning on in-domain feedback + distillation from a larger teacher, measured on held-out rows. |
+| accuracy | **+30%** (0.744 → ≥0.967) | 0.744 (0.760 after head fine-tune) | **not reachable by calibration or exact inference.** A 0.967 argmax score on this benchmark exceeds the teacher self-agreement ceiling (0.735) and the published SOTA (0.766). Head-only fine-tuning on 1,500 in-domain items bought **+0.005** (iteration 4). The honest path is full fine-tuning / distillation measured on held-out rows, and the realistic expectation is a few points, not 30%. |
 | peak memory | **−40%** (2393 → ≤1436 MB) | 2393 MB | blocked on torch quantisation; ONNX int8 (which quantises embeddings and MatMuls, not just Linear) is the next attempt. A 322M-parameter encoder variant is the fallback. |
 | CPU utilisation | **−30%** (794% → ≤556%) | 794% | reachable by thread count (4 threads → 399%) but that trades latency; the real lever is fewer FLOPs per decision (shorter context, smaller encoder, int8 kernels), which is what the next iterations measure. |
 
