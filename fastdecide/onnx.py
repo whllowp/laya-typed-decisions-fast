@@ -77,6 +77,102 @@ def quantize(src: str, out_path: str) -> str:
     return out_path
 
 
+def quantize_static(src: str, out_path: str, samples: list, *, per_channel: bool = True) -> str:
+    """Static int8 quantisation with a real calibration pass.
+
+    Dynamic quantisation picks activation scales with no data, which is the worst case for a
+    421M encoder whose output is a calibrated distribution. Static quantisation observes the
+    activation ranges on in-domain examples first, which is what usually closes most of the
+    accuracy gap.
+
+    `samples` is a list of feed dicts (numpy arrays), produced by `calibration_samples()`.
+    """
+    from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static
+
+    class Reader(CalibrationDataReader):
+        def __init__(self, rows: list) -> None:
+            self._rows = rows
+            self._index = 0
+
+        def get_next(self):
+            if self._index >= len(self._rows):
+                return None
+            row = self._rows[self._index]
+            self._index += 1
+            return row
+
+        def rewind(self) -> None:
+            self._index = 0
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    quantize_static(
+        src,
+        out_path,
+        Reader(samples),
+        quant_format=QuantFormat.QDQ,
+        per_channel=per_channel,
+        activation_type=QuantType.QUInt8,
+        weight_type=QuantType.QInt8,
+    )
+    return out_path
+
+
+def calibration_samples(model_dir: str, data_path: str, *, limit: int = 64, batch_size: int = 8) -> list:
+    """Build calibration feed dicts from real benchmark rows (state/questions columns)."""
+    from laya.agent import Agent, _fix_tokenizer_config
+    from laya.common import QTYPES, build_sequence, collate_items, render_options
+
+    import json as _json
+
+    import pyarrow.parquet as pq
+
+    with open(os.path.join(model_dir, "rl_agent_config.json"), encoding="utf-8") as handle:
+        cfg = _json.load(handle)
+    _fix_tokenizer_config(model_dir)
+    from transformers import AutoTokenizer
+
+    tok_dir = os.path.join(model_dir, "tokenizer")
+    tok = AutoTokenizer.from_pretrained(tok_dir if os.path.isdir(tok_dir) else cfg.get("encoder"))
+    max_len = int(cfg.get("max_len", 512))
+    head_max_len = int(cfg.get("head_max_len", 192))
+
+    table = pq.read_table(data_path)
+    feeds: list = []
+    groups: list = []
+    for index in range(min(limit, table.num_rows)):
+        state = _json.loads(table.column("state")[index].as_py())
+        questions = _json.loads(table.column("questions")[index].as_py())
+        items = []
+        for qid, qdef in questions.items():
+            q = Agent._to_internal(qdef)
+            seq, markers = build_sequence(tok, state, q, max_len, head_max_len)
+            if len(markers) != len(render_options(q)):
+                continue
+            items.append({"ids": seq, "markers": markers, "qtype": QTYPES[q["t"]]})
+        if items:
+            groups.append(items)
+        if len(groups) == batch_size:
+            batch = collate_items(groups, tok.pad_token_id)
+            feeds.append({
+                "input_ids": batch["input_ids"].numpy(),
+                "attention_mask": batch["attention_mask"].numpy(),
+                "marker_pos": batch["marker_pos"].numpy(),
+                "marker_mask": batch["marker_mask"].numpy(),
+                "qtype": batch["qtype"].numpy(),
+            })
+            groups = []
+    if groups:
+        batch = collate_items(groups, tok.pad_token_id)
+        feeds.append({
+            "input_ids": batch["input_ids"].numpy(),
+            "attention_mask": batch["attention_mask"].numpy(),
+            "marker_pos": batch["marker_pos"].numpy(),
+            "marker_mask": batch["marker_mask"].numpy(),
+            "qtype": batch["qtype"].numpy(),
+        })
+    return feeds
+
+
 # --------------------------------------------------------------------------- runtime
 class OnnxEngine:
     """Runs the exported graph with ONNX Runtime. No torch model is ever constructed.
