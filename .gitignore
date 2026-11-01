@@ -6,3 +6,8 @@ data/*.parquet
 
 models/
 
+models/onnx/*.onnx
+models/onnx/*.data
+*.onnx
+*.onnx.data
+

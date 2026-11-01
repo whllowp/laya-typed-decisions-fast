@@ -77,6 +77,38 @@ correct reading: the head was re-fitted, the encoder's knowledge was not extende
 in-domain head fine-tune is a real feature (it is one command, and it works from feedback JSONL
 too), but it is not a route to +30% accuracy.
 
+### 5. ONNX Runtime int8 — memory target met, accuracy target not
+
+Getting a runnable graph took three real fixes, all now in `fastdecide/onnx.py`:
+
+1. `aten::_transformer_encoder_layer_fwd` has no ONNX symbolic → disable the fused path
+   (`torch.backends.mha.set_fastpath_enabled(False)`).
+2. The TorchScript exporter bakes the traced sequence length into the attention reshapes, so any
+   other input length fails at runtime → export with the **dynamo** exporter instead.
+3. Dynamo's declared shapes break ORT's quantiser shape inference (`(1028) vs (256)`) → clear
+   `graph.value_info` before quantising; and the quantised graph keeps opset 17 while its `Split`
+   nodes use opset-18 `num_outputs` → bump the opset import to 18.
+
+The result, same 40 rows:
+
+| run | accuracy | ECE | p50 / row | rows/s | CPU % | peak RSS |
+|---|---|---|---|---|---|---|
+| CPU fp32 torch (baseline) | 0.7436 | 0.5518 | 2038 ms | 0.473 | 794% | 2393 MB |
+| CPU int8 ONNX Runtime | **0.6564** | 0.5317 | 1610 ms | 0.586 | 786% | **1202 MB** |
+
+* **Memory: −49.8%** (2393 → 1202 MB) against a −40% target — the goal is met. The int8 weights are
+  422 MB on disk versus 1686 MB for the fp32 graph.
+* **Throughput +24%**, latency −21%, CPU utilisation unchanged (the same cores stay busy for less
+  time).
+* **Accuracy −8.7 points** (0.7436 → 0.6564). Weight-only dynamic quantisation is too lossy for a
+  model whose whole contract is calibrated probabilities, so this configuration is **not**
+  shippable as-is.
+
+Why it is not the end of the road: dynamic quantisation picks per-tensor scales with no data, which
+is the worst case for a 421M encoder. ORT's *static* quantisation with a calibration pass over a few
+hundred in-domain examples typically recovers most of the gap, and the calibration data is exactly
+the train split that is already downloaded. That is iteration 6.
+
 ## Target tracking (objective item 4)
 
 Targets are relative to iteration 0, measured on the same 40-row subset.
@@ -84,7 +116,7 @@ Targets are relative to iteration 0, measured on the same 40-row subset.
 | dimension | target | current | status |
 |---|---|---|---|
 | accuracy | **+30%** (0.744 → ≥0.967) | 0.744 (0.760 after head fine-tune) | **not reachable by calibration or exact inference.** A 0.967 argmax score on this benchmark exceeds the teacher self-agreement ceiling (0.735) and the published SOTA (0.766). Head-only fine-tuning on 1,500 in-domain items bought **+0.005** (iteration 4). The honest path is full fine-tuning / distillation measured on held-out rows, and the realistic expectation is a few points, not 30%. |
-| peak memory | **−40%** (2393 → ≤1436 MB) | 2393 MB | blocked on torch quantisation; ONNX int8 (which quantises embeddings and MatMuls, not just Linear) is the next attempt. A 322M-parameter encoder variant is the fallback. |
+| peak memory | **−40%** (2393 → ≤1436 MB) | **1202 MB with ONNX int8** (2393 → −49.8%) | **met** by iteration 5; still needs an accuracy fix (static quantisation) before it is shippable. |
 | CPU utilisation | **−30%** (794% → ≤556%) | 794% | reachable by thread count (4 threads → 399%) but that trades latency; the real lever is fewer FLOPs per decision (shorter context, smaller encoder, int8 kernels), which is what the next iterations measure. |
 
 ## Next iterations

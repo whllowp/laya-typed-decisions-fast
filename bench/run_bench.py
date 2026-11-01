@@ -43,6 +43,8 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--warmup", type=int, default=1, help="rows to run before measuring")
     parser.add_argument("--out", default=None, help="write the result JSON here")
     parser.add_argument("--label", default="", help="name for this configuration in the output")
+    parser.add_argument("--engine", default="torch", choices=["torch", "onnx"], help="inference backend")
+    parser.add_argument("--onnx", default=None, help="path to the exported .onnx graph (with --engine onnx)")
     args = parser.parse_args(argv)
 
     rows = [parse_row(row) for row in load_rows(args.test, args.limit)]
@@ -51,13 +53,20 @@ def main(argv: List[str] | None = None) -> int:
         return 2
     print("rows: %d  (%d decisions)" % (len(rows), sum(len(r["questions"]) for r in rows)))
 
-    engine = TorchEngine(
-        args.model_dir,
-        device=args.device,
-        threads=args.threads,
-        dtype=args.dtype,
-        quantize=args.quantize,
-    )
+    if args.engine == "onnx":
+        if not args.onnx:
+            parser.error("--engine onnx needs --onnx <path>")
+        from fastdecide.onnx import OnnxEngine
+
+        engine = OnnxEngine(args.model_dir, args.onnx, threads=args.threads or None, batch_size=args.batch_size)
+    else:
+        engine = TorchEngine(
+            args.model_dir,
+            device=args.device,
+            threads=args.threads,
+            dtype=args.dtype,
+            quantize=args.quantize,
+        )
     info = engine.info()
     print("engine: %s" % json.dumps(info))
 

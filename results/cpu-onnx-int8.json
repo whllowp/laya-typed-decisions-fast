@@ -1,0 +1,47 @@
+{
+  "label": "cpu-onnx-int8",
+  "config": {
+    "device": "cpu",
+    "threads": 8,
+    "dtype": "fp32",
+    "quantize": false,
+    "batch_size": 1
+  },
+  "engine": {
+    "engine": "onnx",
+    "path": "models\\onnx\\model_dyn.int8.onnx",
+    "size_mb": 402.3,
+    "int8": true,
+    "threads": 8,
+    "max_len": 1024,
+    "head_max_len": 256
+  },
+  "rows": 39,
+  "decisions": 195,
+  "accuracy": 0.6564,
+  "accuracy_by_type": {
+    "choice": 0.641,
+    "noul": 0.7949,
+    "score": 0.6026
+  },
+  "soft_accuracy": 0.4344,
+  "brier": 0.5078,
+  "ece": 0.5317,
+  "score_mae": 0.5462,
+  "score_level_accuracy": 0.4103,
+  "latency_ms": {
+    "p50": 1610.2,
+    "p95": 2226.1,
+    "mean": 1707.4
+  },
+  "throughput_rows_per_s": 0.586,
+  "wall_s": 66.588,
+  "cpu_s": 523.422,
+  "cpu_utilization_pct": 786.1,
+  "memory": {
+    "rss_baseline_mb": 1169.5,
+    "rss_peak_mb": 1201.8,
+    "rss_growth_mb": 32.3,
+    "samples": 1081
+  }
+}
