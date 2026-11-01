@@ -1,0 +1,48 @@
+{
+  "label": "cpu-fp32-b1",
+  "config": {
+    "device": "cpu",
+    "threads": 8,
+    "dtype": "fp32",
+    "quantize": false,
+    "batch_size": 1
+  },
+  "engine": {
+    "engine": "torch",
+    "device": "cpu",
+    "dtype": "fp32",
+    "quantized": false,
+    "threads": 8,
+    "parameters": 421293827,
+    "max_len": 1024,
+    "head_max_len": 256
+  },
+  "rows": 39,
+  "decisions": 195,
+  "accuracy": 0.7436,
+  "accuracy_by_type": {
+    "choice": 0.6667,
+    "noul": 0.8974,
+    "score": 0.7436
+  },
+  "soft_accuracy": 0.4948,
+  "brier": 0.4309,
+  "ece": 0.5518,
+  "score_mae": 0.4505,
+  "score_level_accuracy": 0.5769,
+  "latency_ms": {
+    "p50": 2038.0,
+    "p95": 2978.1,
+    "mean": 2112.1
+  },
+  "throughput_rows_per_s": 0.473,
+  "wall_s": 82.372,
+  "cpu_s": 653.891,
+  "cpu_utilization_pct": 793.8,
+  "memory": {
+    "rss_baseline_mb": 2365.6,
+    "rss_peak_mb": 2393.4,
+    "rss_growth_mb": 27.9,
+    "samples": 1334
+  }
+}

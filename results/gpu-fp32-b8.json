@@ -1,0 +1,48 @@
+{
+  "label": "gpu-fp32-b8",
+  "config": {
+    "device": "cuda",
+    "threads": 16,
+    "dtype": "fp32",
+    "quantize": false,
+    "batch_size": 8
+  },
+  "engine": {
+    "engine": "torch",
+    "device": "cuda",
+    "dtype": "fp32",
+    "quantized": false,
+    "threads": 16,
+    "parameters": 421293827,
+    "max_len": 1024,
+    "head_max_len": 256
+  },
+  "rows": 39,
+  "decisions": 195,
+  "accuracy": 0.7487,
+  "accuracy_by_type": {
+    "choice": 0.6667,
+    "noul": 0.8974,
+    "score": 0.7564
+  },
+  "soft_accuracy": 0.4947,
+  "brier": 0.431,
+  "ece": 0.557,
+  "score_mae": 0.4506,
+  "score_level_accuracy": 0.5769,
+  "latency_ms": {
+    "p50": 32.0,
+    "p95": 37.8,
+    "mean": 32.5
+  },
+  "throughput_rows_per_s": 30.742,
+  "wall_s": 1.269,
+  "cpu_s": 1.219,
+  "cpu_utilization_pct": 96.1,
+  "memory": {
+    "rss_baseline_mb": 1971.0,
+    "rss_peak_mb": 1997.6,
+    "rss_growth_mb": 26.6,
+    "samples": 26
+  }
+}

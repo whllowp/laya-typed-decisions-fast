@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "laya-typed-decisions-fast"
+version = "0.1.0"
+description = "CPU-first runtime, benchmark harness, and fine-tuning loop for Laya typed-decision checkpoints"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+keywords = ["laya", "typed-decisions", "cpu", "quantization", "calibration", "benchmark"]
+dependencies = [
+    "laya>=0.3.4",
+    "torch>=2.0.0",
+    "numpy>=1.20.0",
+    "pyarrow>=14.0.0",
+]
+
+[project.optional-dependencies]
+bench = ["psutil>=5.9"]
+onnx = ["onnx>=1.16", "onnxruntime>=1.18"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+laya-bench = "bench.run_bench:main"
+
+[tool.setuptools.packages.find]
+include = ["fastdecide*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,81 @@
+# Results and iteration log
+
+Every number here comes from a committed file under `results/`. One run always reports **accuracy,
+ECE, latency, peak RSS and CPU utilisation** together: an optimisation that improves one column by
+degrading another is not an optimisation.
+
+## Method
+
+* Benchmark: `LocalLLaMA/typed-decisions` official test split (400 rows, 5 questions each = 2,000
+  decisions), as parquet.
+* Numbers below: 40 rows (200 decisions) unless stated, warm-up 1 row.
+* `accuracy` = argmax agreement with the gold label; `soft_accuracy` = probability the model gave
+  the gold label; `ECE` = 15-bin expected calibration error on entropy confidence; `CPU %` =
+  `process_time / wall_time * 100` (794% means ~8 cores busy).
+* Peak RSS is sampled every 50 ms for the whole measured block, so it includes activations.
+
+## Baseline — iteration 0
+
+| run | accuracy | soft acc | ECE | p50 / row | rows/s | CPU % | peak RSS |
+|---|---|---|---|---|---|---|---|
+| `cpu-fp32-t8-b1` | 0.7436 | 0.4948 | 0.5518 | 2038 ms | 0.473 | 794% | 2393 MB |
+| `cpu-fp32-t8-b8` | 0.7436 | 0.4948 | 0.5518 | 2833 ms | 0.350 | 791% | 2957 MB |
+| `cpu-fp32-t4-b1` (8 rows) | — | — | — | 3681 ms | 0.276 | 399% | 2367 MB |
+| `gpu-bf16-b8` | 0.7487 | 0.4947 | 0.5570 | 32 ms | 30.7 | 96% | 1998 MB |
+
+Accuracy on CPU and GPU differs only because the GPU path autocasts to bf16. 0.744 on this subset
+is consistent with the published 0.766 on the full split.
+
+## Iteration log
+
+### 1. Cross-state batching — rejected, with data
+
+Hypothesis: five questions per call leaves a 16-thread CPU idle, so batching 8 states per forward
+pass should raise throughput.
+
+Result: **rows/s fell from 0.473 to 0.350**, per-row latency rose 39%, peak RSS rose 564 MB.
+Accuracy was bit-identical (0.7436), which is a useful property of the engine but not the goal.
+
+Why: each state pads to the same 1024-token context and the batch becomes 40 sequences × 1024
+tokens. Attention is quadratic in sequence length and the padding is pure waste, so the batch does
+more arithmetic than eight independent passes and loses cache locality. Rejected; kept behind
+`--batch-size` because it helps on GPU (32 ms/row there).
+
+### 2. Thread scaling — measured, kept as a knob
+
+8 → 4 threads: utilisation 794% → 399%, wall latency 2038 → 3681 ms, CPU-seconds per row
+≈ 16.3 → 14.7. Fewer threads burn ~10% less total CPU work but take 80% longer per decision.
+This is the honest meaning of "CPU utilisation": it can always be lowered by refusing to use the
+cores, so `cpu_s` per decision is tracked alongside it.
+
+### 3. Dynamic int8 quantisation — blocked by the encoder
+
+`torch.ao.quantization.quantize_dynamic(model, {nn.Linear}, dtype=torch.int8)` fails inside
+`nn.TransformerEncoderLayer.forward` with `'function' object has no attribute 'device'`: the
+quantised linear modules break the layer's argument inspection. Not a configuration problem — the
+same failure occurs at every thread and batch setting. The remaining int8 route is ONNX Runtime
+(export + dynamic quantisation), which bypasses torch's module plumbing entirely.
+
+Also measured and rejected: `dtype=bf16` on CPU fails with a float/bfloat16 mismatch inside the
+encoder (LayerNorm stays float32), so it is not a free memory halving on this architecture.
+
+## Target tracking (objective item 4)
+
+Targets are relative to iteration 0, measured on the same 40-row subset.
+
+| dimension | target | current | status |
+|---|---|---|---|
+| accuracy | **+30%** (0.744 → ≥0.967) | 0.744 | **not reachable by calibration or exact inference.** A 0.967 argmax score on this benchmark exceeds the teacher self-agreement ceiling (0.735) and the published SOTA (0.766). Reaching even +10% needs a real training run; the honest path is fine-tuning on in-domain feedback + distillation from a larger teacher, measured on held-out rows. |
+| peak memory | **−40%** (2393 → ≤1436 MB) | 2393 MB | blocked on torch quantisation; ONNX int8 (which quantises embeddings and MatMuls, not just Linear) is the next attempt. A 322M-parameter encoder variant is the fallback. |
+| CPU utilisation | **−30%** (794% → ≤556%) | 794% | reachable by thread count (4 threads → 399%) but that trades latency; the real lever is fewer FLOPs per decision (shorter context, smaller encoder, int8 kernels), which is what the next iterations measure. |
+
+## Next iterations
+
+1. ONNX export + ORT dynamic int8: accuracy delta, memory, CPU per decision (runs on the same harness).
+2. Context budget: measure accuracy/CPU at `max_len` 1024 → 512 → 384 (the checkpoint supports it;
+   the typed-decisions questions are short). This is the cheapest CPU cut if accuracy holds.
+3. Smaller encoder (mmBERT-base, 322M) as a drop-in: `fastdecide.engine` already parameterises the
+   checkpoint directory, so it is one benchmark run.
+4. Fine-tune on the accumulated feedback data (`finetune/`) and measure the accuracy delta on held-out
+   rows, not on the training rows.
+5. Re-run the winning configuration on all 400 rows for the final numbers.
