@@ -75,6 +75,7 @@ def cloud_server(api_key: str, upstream_url: str) -> Iterator[str]:
         cloud_timeout=5.0,
     )
     engines, default = serve.build_engines(args)
+    previous = dict(serve.STATE)
     serve.STATE["engines"] = engines
     serve.STATE["default_provider"] = default
     server = ThreadingHTTPServer(("127.0.0.1", 0), serve.make_handler())
@@ -87,6 +88,8 @@ def cloud_server(api_key: str, upstream_url: str) -> Iterator[str]:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+        serve.STATE.clear()
+        serve.STATE.update(previous)
 
 
 def _post(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -189,6 +192,7 @@ def test_cloud_shaped_alias_prefers_cloud_when_both_enabled() -> None:
             return {"answers": {"q1": {"type": "choice", "choice": "local"}}}
 
     with fake_cloud() as upstream:
+        previous = dict(serve.STATE)
         serve.STATE["engines"] = {
             "local": FakeLocal(),
             "cloud": CloudDecisionEngine(api_key="sk-test", base_url=upstream),
@@ -218,5 +222,7 @@ def test_cloud_shaped_alias_prefers_cloud_when_both_enabled() -> None:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+            serve.STATE.clear()
+            serve.STATE.update(previous)
 
 
