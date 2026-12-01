@@ -1,17 +1,19 @@
 # laya-typed-decisions-fast
 
 A **CPU-first** runtime, benchmark harness, and fine-tuning loop for
-[Laya](https://huggingface.co/convaiinnovations/laya-typed-decisions) typed-decision checkpoints.
+[Laya](https://huggingface.co/convaiinnovations/laya-typed-decisions) typed-decision checkpoints,
+plus a cloud backend for Qianwen Token Plan's `decision-model-preview`.
 
 Laya answers *typed questions* (`choice` / `score` / `noul`) about one piece of unstructured state
 in a single forward pass and returns calibrated probabilities. The upstream runtime targets a T4;
 this project targets the machine you actually have: a CPU, with the knobs and the numbers that
-matter for deploying and improving it there.
+matter for deploying and improving it there. The same HTTP contract can also be served by the
+cloud model, so a caller can switch backends without changing its request shape.
 
 ```
-fastdecide/     engines (torch, thread/dtype/quantisation knobs), metrics, bench helpers
+fastdecide/     engines (torch, thread/dtype/quantisation knobs), cloud client, metrics, bench helpers
 bench/          one run = accuracy + peak memory + CPU utilisation + latency
-deploy/         one-file HTTP server and a one-command launcher
+deploy/         one-file HTTP server (local and/or cloud) and a one-command launcher
 finetune/       simplified fine-tuning over feedback data (see FINETUNE.md)
 results/        committed benchmark outputs, so every claim has a file behind it
 RESULTS.md      the baseline table, the iteration log, and what did not work
@@ -32,6 +34,70 @@ curl -s -X POST http://127.0.0.1:8077/decide -H "content-type: application/json"
 
 `deploy/serve.py` is the whole server: stdlib `http.server`, one lock, `GET /health` and
 `POST /decide`. No FastAPI, no service package, no YAML.
+
+## Cloud decision model (Qianwen Token Plan)
+
+The same server can delegate typed decisions to Qianwen's
+[`decision-model-preview`](https://platform.qianwenai.com/docs/token-plan/best-practices/decision-model).
+This is useful when you want the cloud model's accuracy without running a local checkpoint, or
+when you want to compare local and cloud answers on the same questions.
+
+```powershell
+# Cloud-only: no torch import, no checkpoint download
+$env:LAYA_CLOUD_API_KEY = "sk-sp-..."   # Token Plan key
+python deploy\serve.py --provider cloud --port 8077
+```
+
+Or with explicit flags:
+
+```powershell
+python deploy\serve.py --provider cloud `
+  --cloud-api-key $env:LAYA_CLOUD_API_KEY `
+  --cloud-model decision-model-preview `
+  --port 8077
+```
+
+The request format is unchanged; add `"provider": "cloud"` to select the backend:
+
+```powershell
+curl -s -X POST http://127.0.0.1:8077/decide -H "content-type: application/json" -d '{
+  "provider": "cloud",
+  "state": {"ticket": "We were billed twice and nobody answered for three days."},
+  "questions": {"disposition": {
+    "type": "choice",
+    "instructions": "Which team?",
+    "criteria": {"billing": "invoices", "technical": "bugs"}
+  }}
+}'
+```
+
+The response keeps the local shape (`model`, `answers`, `provider`) and adds the cloud `usage`
+object when the service returns one. `POST /systemone` and
+`POST /compatible-mode/v1/systemone` are aliases for clients that already use the cloud URL.
+
+To expose both backends from one process, run `--provider both` (this loads the local checkpoint
+too) and select per request with `"provider": "local"` or `"provider": "cloud"`. The default
+provider is `local`; with `--provider cloud` it is `cloud`. The cloud-shaped alias paths
+(`/systemone`, `/compatible-mode/v1/systemone`) prefer `cloud` when it is enabled, so an
+unchanged cloud client reaches the cloud model; an explicit `"provider"` still wins. `/health`
+lists every enabled provider under `providers` without exposing the API key.
+
+Cloud configuration environment variables:
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `LAYA_PROVIDER` | `local` | `local`, `cloud`, or `both` |
+| `LAYA_CLOUD_API_KEY` | — | Token Plan key (`ANTHROPIC_AUTH_TOKEN` is also accepted) |
+| `LAYA_CLOUD_BASE_URL` | `https://token-plan.maas.qianwenaiapi.com` | API origin |
+| `LAYA_CLOUD_MODEL` | `decision-model-preview` | cloud model id |
+| `LAYA_CLOUD_TIMEOUT` | `30` | request timeout in seconds |
+
+The adapter uses only the Python standard library (`urllib`), so a cloud-only deployment does
+not need `torch`, `laya`, or a downloaded checkpoint. Requests are sent to
+`/compatible-mode/v1/systemone` with `Authorization: Bearer <key>`; an HTTP error from the cloud
+service is surfaced as `502`/`400` with the provider's `detail` message, and the key is never
+included in `/health`, logs, or error text. Per the Qianwen documentation, the decision model is
+currently available on Token Plan **personal** plans.
 
 ## Benchmark
 

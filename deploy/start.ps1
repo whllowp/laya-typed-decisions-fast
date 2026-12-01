@@ -3,6 +3,7 @@
 #   deploy\start.ps1                         # CPU, port 8077, checkpoint from the hub cache
 #   deploy\start.ps1 -Threads 4 -Port 9000   # fewer cores, another port
 #   deploy\start.ps1 -ModelDir D:\models\laya-typed-decisions
+#   deploy\start.ps1 -Provider cloud         # Qianwen decision-model-preview, no checkpoint
 #
 # There is no config file and no service wrapper to install: this script is the deployment.
 param(
@@ -10,6 +11,11 @@ param(
     [int]$Port = 8077,
     [int]$Threads = 0,
     [string]$Device = "cpu",
+    [ValidateSet("local", "cloud", "both")]
+    [string]$Provider = $(if ($env:LAYA_PROVIDER) { $env:LAYA_PROVIDER } else { "local" }),
+    [string]$CloudApiKey = $env:LAYA_CLOUD_API_KEY,
+    [string]$CloudBaseUrl = $env:LAYA_CLOUD_BASE_URL,
+    [string]$CloudModel = $env:LAYA_CLOUD_MODEL,
     [switch]$SkipInstall
 )
 
@@ -24,10 +30,14 @@ if (-not (Test-Path $python)) {
 }
 
 if (-not $SkipInstall) {
-    Write-Host "[deploy] installing dependencies"
-    & $python -m pip install --upgrade pip -q
-    & $python -m pip install -e $root -q
-    & $python -m pip install psutil -q
+    if ($Provider -eq "cloud") {
+        Write-Host "[deploy] cloud-only: skipping torch/laya install"
+    } else {
+        Write-Host "[deploy] installing dependencies"
+        & $python -m pip install --upgrade pip -q
+        & $python -m pip install -e $root -q
+        & $python -m pip install psutil -q
+    }
 }
 
 # CPU-only machines: make sure torch is a CPU build rather than failing on a missing CUDA runtime.
@@ -36,5 +46,17 @@ $env:PYTHONUTF8 = "1"
 if ($Threads -gt 0) { $env:OMP_NUM_THREADS = "$Threads" }
 
 if (-not $ModelDir) { $ModelDir = "convaiinnovations/laya-typed-decisions" }
-Write-Host "[deploy] starting: model=$ModelDir device=$Device port=$Port threads=$Threads"
-& $python (Join-Path $root "deploy\serve.py") --model-dir $ModelDir --device $Device --port $Port --threads $Threads
+if ($CloudApiKey) { $env:LAYA_CLOUD_API_KEY = $CloudApiKey }
+if ($CloudBaseUrl) { $env:LAYA_CLOUD_BASE_URL = $CloudBaseUrl }
+if ($CloudModel) { $env:LAYA_CLOUD_MODEL = $CloudModel }
+
+$serveArgs = @(
+    (Join-Path $root "deploy\serve.py"),
+    "--provider", $Provider,
+    "--model-dir", $ModelDir,
+    "--device", $Device,
+    "--port", "$Port",
+    "--threads", "$Threads"
+)
+Write-Host "[deploy] starting: provider=$Provider model=$ModelDir device=$Device port=$Port threads=$Threads"
+& $python @serveArgs

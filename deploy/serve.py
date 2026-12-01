@@ -1,20 +1,33 @@
-"""One-file, CPU-first HTTP server for a Laya typed-decisions checkpoint.
+"""One-file, CPU-first HTTP server for Laya typed decisions.
 
-This is the "simplified deployment" of the fast runtime: no framework, no service package, no
-config file — one process, two endpoints, and environment variables for the few knobs that matter.
+Two backends share one request contract:
 
-    python deploy/serve.py --model-dir <checkpoint> --port 8077 --threads 8
+* ``local``  - the CPU-first Laya torch runtime (default, backward compatible)
+* ``cloud``  - Qianwen Token Plan ``decision-model-preview`` via the
+  ``/compatible-mode/v1/systemone`` endpoint
 
-Environment overrides (all optional): ``LAYA_PORT``, ``LAYA_HOST``, ``LAYA_THREADS``,
-``LAYA_MODEL_DIR``, ``LAYA_BATCH_SIZE``, ``LAYA_MAX_QUEUE``.
+A request can select a backend with ``"provider": "local" | "cloud"``. Start
+with ``--provider cloud`` for a cloud-only deployment (no torch import), or
+``--provider both`` to expose both. The default is configured by
+``--provider`` / ``LAYA_PROVIDER``.
+
+    python deploy/serve.py --provider cloud --port 8077
+    python deploy/serve.py --model-dir <checkpoint> --provider both
+
+Environment overrides (all optional): ``LAYA_PORT``, ``LAYA_HOST``,
+``LAYA_PROVIDER``, ``LAYA_MODEL_DIR``, ``LAYA_THREADS``, ``LAYA_BATCH_SIZE``,
+``LAYA_CLOUD_API_KEY`` (also ``ANTHROPIC_AUTH_TOKEN``),
+``LAYA_CLOUD_BASE_URL``, ``LAYA_CLOUD_MODEL``, ``LAYA_CLOUD_TIMEOUT``.
 
 Endpoints
 ---------
-``GET  /health``  liveness, model info, thread count, and the queue depth
-``POST /decide``  ``{"state": ..., "questions": {...}, "model": "typed-decisions"}`` -> answers
+``GET  /health``  liveness, provider summary, model info, queue-less counters
+``POST /decide``  ``{"provider": "local"|"cloud", "state": ..., "questions": {...}}``
+``POST /systemone`` and ``POST /compatible-mode/v1/systemone`` are aliases of
+``/decide`` so cloud-shaped clients can point at this server unchanged.
 
-The server serialises inference behind one lock (the torch module is not re-entrant here) and
-answers from a small thread pool, so a health probe never waits behind a decision.
+The local engine serialises inference behind one lock (the torch module is not
+re-entrant here); health requests never wait behind a decision.
 """
 from __future__ import annotations
 
@@ -25,13 +38,68 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fastdecide.engine import TorchEngine  # noqa: E402
+from fastdecide.cloud import (  # noqa: E402
+    DEFAULT_BASE_URL,
+    DEFAULT_MODEL,
+    CloudDecisionEngine,
+    CloudDecisionError,
+)
 
-STATE: Dict[str, Any] = {"engine": None, "lock": threading.Lock(), "started": time.time(), "decisions": 0, "errors": 0}
+STATE: Dict[str, Any] = {
+    "engines": {},
+    "default_provider": "local",
+    "lock": threading.Lock(),
+    "started": time.time(),
+    "decisions": 0,
+    "errors": 0,
+}
+
+
+def _env_cloud_key() -> str:
+    return (
+        os.environ.get("LAYA_CLOUD_API_KEY")
+        or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+        or os.environ.get("DASHSCOPE_API_KEY")
+        or ""
+    )
+
+
+def build_engines(args: argparse.Namespace) -> Tuple[Dict[str, Any], str]:
+    """Construct the configured providers without importing torch for cloud-only."""
+    provider = (args.provider or "local").lower()
+    engines: Dict[str, Any] = {}
+    if provider in ("local", "both"):
+        from fastdecide.engine import TorchEngine
+
+        engines["local"] = TorchEngine(
+            args.model_dir,
+            device=args.device,
+            threads=args.threads,
+            dtype=args.dtype,
+        )
+    if provider in ("cloud", "both"):
+        api_key = (args.cloud_api_key or _env_cloud_key()).strip()
+        if not api_key:
+            raise SystemExit(
+                "cloud provider requires an API key: use --cloud-api-key or "
+                "LAYA_CLOUD_API_KEY / ANTHROPIC_AUTH_TOKEN"
+            )
+        engines["cloud"] = CloudDecisionEngine(
+            api_key=api_key,
+            base_url=args.cloud_base_url,
+            model=args.cloud_model,
+            timeout=args.cloud_timeout,
+        )
+    if not engines:
+        raise SystemExit("no provider enabled")
+    default = "cloud" if provider == "cloud" else "local"
+    if default not in engines:
+        default = provider if provider in engines else next(iter(engines))
+    return engines, default
 
 
 def make_handler() -> type:
@@ -49,22 +117,44 @@ def make_handler() -> type:
             self.end_headers()
             self.wfile.write(body)
 
+        def _provider(self, payload: Dict[str, Any], path_default: Optional[str] = None) -> Tuple[str, Any]:
+            requested = payload.get("provider") or path_default or STATE["default_provider"]
+            requested = str(requested).lower()
+            engines = STATE["engines"]
+            if requested not in engines:
+                available = sorted(engines)
+                self._send(400, {
+                    "detail": "provider %r is not enabled; available: %s"
+                    % (requested, ", ".join(available)),
+                })
+                return "", None
+            return requested, engines[requested]
+
         def do_GET(self) -> None:  # noqa: N802 - http.server API
             if self.path not in ("/health", "/", "/ready"):
                 self._send(404, {"detail": "not found"})
                 return
-            engine = STATE["engine"]
+            engines = STATE["engines"]
+            default = STATE["default_provider"]
+            engine = engines.get(default)
             self._send(200, {
                 "status": "ok",
                 "ready": True,
                 "uptime_s": round(time.time() - STATE["started"], 1),
                 "decisions": STATE["decisions"],
                 "errors": STATE["errors"],
+                "provider": default,
+                "providers": {name: item.info() for name, item in engines.items()},
+                # kept for clients that read the old single-engine field
                 "engine": engine.info() if engine else None,
             })
 
         def do_POST(self) -> None:  # noqa: N802 - http.server API
-            if self.path != "/decide":
+            if self.path not in (
+                "/decide",
+                "/systemone",
+                "/compatible-mode/v1/systemone",
+            ):
                 self._send(404, {"detail": "not found"})
                 return
             try:
@@ -72,6 +162,9 @@ def make_handler() -> type:
                 payload = json.loads(self.rfile.read(length) or b"{}")
             except ValueError as exc:
                 self._send(400, {"detail": "invalid JSON: %s" % exc})
+                return
+            if not isinstance(payload, dict):
+                self._send(400, {"detail": "request body must be a JSON object"})
                 return
             state = payload.get("state")
             questions = payload.get("questions") or {}
@@ -81,16 +174,35 @@ def make_handler() -> type:
             if not questions:
                 self._send(400, {"detail": "'questions' must not be empty"})
                 return
-            engine = STATE["engine"]
+            provider, engine = self._provider(
+                payload,
+                path_default=(
+                    "cloud"
+                    if self.path in ("/systemone", "/compatible-mode/v1/systemone")
+                    and "cloud" in STATE["engines"]
+                    else None
+                ),
+            )
+            if engine is None:
+                return
             started = time.perf_counter()
             try:
-                with STATE["lock"]:
+                if provider == "local":
+                    with STATE["lock"]:
+                        result = engine.predict(state, questions)
+                else:
                     result = engine.predict(state, questions)
+            except CloudDecisionError as exc:
+                STATE["errors"] += 1
+                status = 502 if not exc.status or exc.status >= 500 else 400
+                self._send(status, {"detail": str(exc), "provider": provider})
+                return
             except Exception as exc:  # noqa: BLE001 - report, do not crash the server
                 STATE["errors"] += 1
                 self._send(500, {"detail": "%s: %s" % (type(exc).__name__, exc)})
                 return
             STATE["decisions"] += 1
+            result.setdefault("provider", provider)
             result["latency_ms"] = round((time.perf_counter() - started) * 1000, 1)
             self._send(200, result)
 
@@ -98,7 +210,10 @@ def make_handler() -> type:
 
 
 def main(argv: Optional[list] = None) -> int:
-    parser = argparse.ArgumentParser(description="Serve a Laya checkpoint with the fast CPU runtime")
+    parser = argparse.ArgumentParser(description="Serve Laya or the Qianwen cloud decision model")
+    parser.add_argument("--provider", default=os.environ.get("LAYA_PROVIDER", "local"),
+                        choices=["local", "cloud", "both"],
+                        help="local, cloud, or both (default: local)")
     parser.add_argument("--model-dir", default=os.environ.get("LAYA_MODEL_DIR", "convaiinnovations/laya-typed-decisions"))
     parser.add_argument("--host", default=os.environ.get("LAYA_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("LAYA_PORT", "8077")))
@@ -106,11 +221,20 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--device", default=os.environ.get("LAYA_DEVICE", "cpu"))
     parser.add_argument("--dtype", default=os.environ.get("LAYA_DTYPE", "fp32"))
     parser.add_argument("--batch-size", type=int, default=int(os.environ.get("LAYA_BATCH_SIZE", "1")))
+    parser.add_argument("--cloud-api-key", default=os.environ.get("LAYA_CLOUD_API_KEY", ""),
+                        help="or set LAYA_CLOUD_API_KEY / ANTHROPIC_AUTH_TOKEN")
+    parser.add_argument("--cloud-base-url", default=os.environ.get("LAYA_CLOUD_BASE_URL", DEFAULT_BASE_URL))
+    parser.add_argument("--cloud-model", default=os.environ.get("LAYA_CLOUD_MODEL", DEFAULT_MODEL))
+    parser.add_argument("--cloud-timeout", type=float, default=float(os.environ.get("LAYA_CLOUD_TIMEOUT", "30")))
     args = parser.parse_args(argv)
 
-    engine = TorchEngine(args.model_dir, device=args.device, threads=args.threads, dtype=args.dtype)
-    STATE["engine"] = engine
-    print("[serve] %s" % json.dumps(engine.info()), flush=True)
+    engines, default = build_engines(args)
+    STATE["engines"] = engines
+    STATE["default_provider"] = default
+    print("[serve] %s" % json.dumps({
+        "provider": default,
+        "providers": {name: item.info() for name, item in engines.items()},
+    }), flush=True)
     server = ThreadingHTTPServer((args.host, args.port), make_handler())
     server.daemon_threads = True
     print("[serve] listening on http://%s:%d  (POST /decide, GET /health)" % (args.host, args.port), flush=True)
