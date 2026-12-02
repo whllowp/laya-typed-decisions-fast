@@ -3,7 +3,7 @@
 Two backends share one request contract:
 
 * ``local``  - the CPU-first Laya torch runtime (default, backward compatible)
-* ``cloud``  - Qianwen Token Plan ``decision-model-preview`` via the
+* ``cloud``  - Aliyun Model Studio / Qianwen ``decision-model`` via the
   ``/compatible-mode/v1/systemone`` endpoint
 
 A request can select a backend with ``"provider": "local" | "cloud"``. Start
@@ -11,12 +11,14 @@ with ``--provider cloud`` for a cloud-only deployment (no torch import), or
 ``--provider both`` to expose both. The default is configured by
 ``--provider`` / ``LAYA_PROVIDER``.
 
-    python deploy/serve.py --provider cloud --port 8077
+    python deploy/serve.py --provider cloud --cloud-workspace ws-... --port 8077
+    python deploy/serve.py --provider cloud --cloud-base-url https://... --port 8077
     python deploy/serve.py --model-dir <checkpoint> --provider both
 
 Environment overrides (all optional): ``LAYA_PORT``, ``LAYA_HOST``,
 ``LAYA_PROVIDER``, ``LAYA_MODEL_DIR``, ``LAYA_THREADS``, ``LAYA_BATCH_SIZE``,
-``LAYA_CLOUD_API_KEY`` (also ``ANTHROPIC_AUTH_TOKEN``),
+``LAYA_CLOUD_API_KEY`` (also ``ANTHROPIC_AUTH_TOKEN`` / ``DASHSCOPE_API_KEY``),
+``LAYA_CLOUD_WORKSPACE`` (also ``DASHSCOPE_WORKSPACE``), ``LAYA_CLOUD_REGION``,
 ``LAYA_CLOUD_BASE_URL``, ``LAYA_CLOUD_MODEL``, ``LAYA_CLOUD_TIMEOUT``.
 
 Endpoints
@@ -43,8 +45,8 @@ from typing import Any, Dict, Optional, Tuple
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fastdecide.cloud import (  # noqa: E402
-    DEFAULT_BASE_URL,
     DEFAULT_MODEL,
+    DEFAULT_REGION,
     CloudDecisionEngine,
     CloudDecisionError,
 )
@@ -86,13 +88,22 @@ def build_engines(args: argparse.Namespace) -> Tuple[Dict[str, Any], str]:
         if not api_key:
             raise SystemExit(
                 "cloud provider requires an API key: use --cloud-api-key or "
-                "LAYA_CLOUD_API_KEY / ANTHROPIC_AUTH_TOKEN"
+                "LAYA_CLOUD_API_KEY / ANTHROPIC_AUTH_TOKEN / DASHSCOPE_API_KEY"
+            )
+        workspace = (getattr(args, "cloud_workspace", "") or "").strip()
+        base_url = (getattr(args, "cloud_base_url", "") or "").strip() or None
+        if workspace and base_url:
+            raise SystemExit(
+                "use either --cloud-workspace (Aliyun) or --cloud-base-url "
+                "(Token Plan/custom), not both"
             )
         engines["cloud"] = CloudDecisionEngine(
             api_key=api_key,
-            base_url=args.cloud_base_url,
+            base_url=base_url,
             model=args.cloud_model,
             timeout=args.cloud_timeout,
+            workspace=workspace or None,
+            region=getattr(args, "cloud_region", DEFAULT_REGION) or DEFAULT_REGION,
         )
     if not engines:
         raise SystemExit("no provider enabled")
@@ -185,13 +196,23 @@ def make_handler() -> type:
             )
             if engine is None:
                 return
+            image = payload.get("image")
+            images = payload.get("images")
+            if provider == "local" and (image is not None or images is not None):
+                self._send(400, {
+                    "detail": "image inputs require the cloud provider",
+                    "provider": provider,
+                })
+                return
             started = time.perf_counter()
             try:
                 if provider == "local":
                     with STATE["lock"]:
                         result = engine.predict(state, questions)
                 else:
-                    result = engine.predict(state, questions)
+                    result = engine.predict(
+                        state, questions, image=image, images=images
+                    )
             except CloudDecisionError as exc:
                 STATE["errors"] += 1
                 status = 502 if not exc.status or exc.status >= 500 else 400
@@ -203,14 +224,23 @@ def make_handler() -> type:
                 return
             STATE["decisions"] += 1
             result.setdefault("provider", provider)
-            result["latency_ms"] = round((time.perf_counter() - started) * 1000, 1)
+            measured = round((time.perf_counter() - started) * 1000, 1)
+            # Cloud responses carry the provider's own latency_ms. Keep it and
+            # expose our wall-clock overhead separately; local responses get
+            # the measured value in the usual field.
+            if "latency_ms" not in result:
+                result["latency_ms"] = measured
+            else:
+                result["server_latency_ms"] = measured
             self._send(200, result)
 
     return Handler
 
 
 def main(argv: Optional[list] = None) -> int:
-    parser = argparse.ArgumentParser(description="Serve Laya or the Qianwen cloud decision model")
+    parser = argparse.ArgumentParser(
+        description="Serve Laya locally, or the Aliyun/Qianwen cloud decision model"
+    )
     parser.add_argument("--provider", default=os.environ.get("LAYA_PROVIDER", "local"),
                         choices=["local", "cloud", "both"],
                         help="local, cloud, or both (default: local)")
@@ -222,9 +252,19 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--dtype", default=os.environ.get("LAYA_DTYPE", "fp32"))
     parser.add_argument("--batch-size", type=int, default=int(os.environ.get("LAYA_BATCH_SIZE", "1")))
     parser.add_argument("--cloud-api-key", default=os.environ.get("LAYA_CLOUD_API_KEY", ""),
-                        help="or set LAYA_CLOUD_API_KEY / ANTHROPIC_AUTH_TOKEN")
-    parser.add_argument("--cloud-base-url", default=os.environ.get("LAYA_CLOUD_BASE_URL", DEFAULT_BASE_URL))
-    parser.add_argument("--cloud-model", default=os.environ.get("LAYA_CLOUD_MODEL", DEFAULT_MODEL))
+                        help="or set LAYA_CLOUD_API_KEY / ANTHROPIC_AUTH_TOKEN / DASHSCOPE_API_KEY")
+    parser.add_argument("--cloud-base-url", default=os.environ.get("LAYA_CLOUD_BASE_URL") or None,
+                        help="Token Plan or custom origin (default: Token Plan)")
+    parser.add_argument("--cloud-workspace",
+                        default=os.environ.get("LAYA_CLOUD_WORKSPACE")
+                        or os.environ.get("DASHSCOPE_WORKSPACE", ""),
+                        help="Aliyun Model Studio workspace id; builds the regional endpoint")
+    parser.add_argument("--cloud-region",
+                        default=os.environ.get("LAYA_CLOUD_REGION")
+                        or os.environ.get("DASHSCOPE_REGION", DEFAULT_REGION),
+                        help="Aliyun region, e.g. cn-beijing (default: %s)" % DEFAULT_REGION)
+    parser.add_argument("--cloud-model", default=os.environ.get("LAYA_CLOUD_MODEL", DEFAULT_MODEL),
+                        help="cloud model id (default: %s)" % DEFAULT_MODEL)
     parser.add_argument("--cloud-timeout", type=float, default=float(os.environ.get("LAYA_CLOUD_TIMEOUT", "30")))
     args = parser.parse_args(argv)
 

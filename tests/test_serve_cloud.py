@@ -12,7 +12,7 @@ import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, Optional
 
 from fastdecide.cloud import DEFAULT_MODEL, CloudDecisionEngine
 
@@ -24,16 +24,20 @@ _spec.loader.exec_module(serve)
 
 
 @contextmanager
-def fake_cloud() -> Iterator[str]:
+def fake_cloud(captured: Optional[Dict[str, Any]] = None) -> Iterator[str]:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args: Any) -> None:
             pass
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("content-length", "0"))
-            self.rfile.read(length)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if captured is not None:
+                captured.setdefault("requests", []).append(body)
             payload = json.dumps({
                 "model": DEFAULT_MODEL,
+                "request_id": "req-server-1",
+                "latency_ms": 9.5,
                 "answers": {
                     "q1": {
                         "choice": "pass",
@@ -109,6 +113,9 @@ def test_cloud_only_server_answers_without_torch() -> None:
         })
         assert result["provider"] == "cloud"
         assert result["answers"]["q1"]["choice"] == "pass"
+        assert result["request_id"] == "req-server-1"
+        assert result["latency_ms"] == 9.5
+        assert "server_latency_ms" in result
 
         # The cloud-shaped path is an alias, so clients can point at either.
         alias = _post(base + "/compatible-mode/v1/systemone", {
@@ -117,6 +124,21 @@ def test_cloud_only_server_answers_without_torch() -> None:
         })
         assert alias["answers"]["q1"]["confidence"] == 0.93
         assert alias["answers"]["q1"]["type"] == "choice"
+
+
+def test_cloud_image_input_is_forwarded_from_the_http_request() -> None:
+    captured: Dict[str, Any] = {}
+    with fake_cloud(captured) as upstream, cloud_server("sk-test", upstream) as base:
+        result = _post(base + "/decide", {
+            "state": {"ticket": "receipt attached"},
+            "questions": {"q1": {"type": "choice", "instructions": "spam?",
+                                 "criteria": {"pass": "normal", "spam": "ads"}}},
+            "image": {"url": "https://example.com/receipt.png"},
+        })
+        assert result["answers"]["q1"]["choice"] == "pass"
+    assert captured["requests"][0]["image"] == {
+        "url": "https://example.com/receipt.png"
+    }
 
 
 def test_health_lists_cloud_as_the_only_provider() -> None:

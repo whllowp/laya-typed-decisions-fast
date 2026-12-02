@@ -14,7 +14,12 @@ from typing import Any, Dict, Iterator, List
 
 import pytest
 
-from fastdecide.cloud import DEFAULT_MODEL, SYSTEMONE_PATH, CloudDecisionEngine, CloudDecisionError
+from fastdecide.cloud import (
+    DEFAULT_MODEL,
+    SYSTEMONE_PATH,
+    CloudDecisionEngine,
+    CloudDecisionError,
+)
 
 
 @contextmanager
@@ -140,4 +145,110 @@ def test_base_url_forms_resolve_to_one_systemone_endpoint() -> None:
         "https://token-plan.example/compatible-mode/v1/systemone",
     ):
         assert CloudDecisionEngine(api_key="key", base_url=base).url == expected
+
+
+def test_stable_model_is_the_default() -> None:
+    assert DEFAULT_MODEL == "decision-model"
+    engine = CloudDecisionEngine(api_key="key", base_url="https://example.invalid")
+    assert engine.model == "decision-model"
+
+
+def test_workspace_builds_the_aliyun_regional_endpoint() -> None:
+    engine = CloudDecisionEngine(
+        api_key="sk-secret",
+        workspace="ws-demo",
+        region="ap-southeast-1",
+    )
+    assert engine.url == (
+        "https://ws-demo.ap-southeast-1.maas.aliyuncs.com"
+        "/compatible-mode/v1/systemone"
+    )
+    info = engine.info()
+    assert info["workspace"] == "ws-demo"
+    assert info["region"] == "ap-southeast-1"
+    assert "sk-secret" not in json.dumps(info)
+
+
+def test_workspace_and_base_url_are_mutually_exclusive() -> None:
+    with pytest.raises(ValueError, match="either base_url or workspace"):
+        CloudDecisionEngine(
+            api_key="key",
+            base_url="https://example.invalid",
+            workspace="ws-demo",
+        )
+
+
+def test_image_is_forwarded_and_cloud_metadata_is_preserved() -> None:
+    response = {
+        "model": DEFAULT_MODEL,
+        "request_id": "req-123",
+        "latency_ms": 12.5,
+        "answers": {"q1": {"type": "choice", "choice": "a"}},
+        "usage": {"input_tokens": 7},
+    }
+    with fake_cloud(response) as captured:
+        engine = CloudDecisionEngine(api_key="key", base_url=captured["base_url"])
+        result = engine.predict(
+            {"ticket": "receipt"},
+            {"q1": {"type": "choice", "instructions": "pick",
+                    "criteria": {"a": "A", "b": "B"}}},
+            image={"url": "https://example.com/receipt.png"},
+        )
+
+    assert captured["requests"][0]["body"]["image"] == {
+        "url": "https://example.com/receipt.png"
+    }
+    assert result["request_id"] == "req-123"
+    assert result["latency_ms"] == 12.5
+
+
+def test_images_array_is_forwarded_and_limits_are_validated() -> None:
+    response = {"model": DEFAULT_MODEL, "answers": {"q1": {"choice": "a"}}}
+    with fake_cloud(response) as captured:
+        engine = CloudDecisionEngine(api_key="key", base_url=captured["base_url"])
+        result = engine.predict(
+            {"id": 1},
+            {"q1": {"type": "choice", "instructions": "pick"}},
+            images=[{"url": "data:image/png;base64,AAAA"}],
+        )
+    assert captured["requests"][0]["body"]["images"] == [
+        {"url": "data:image/png;base64,AAAA"}
+    ]
+    assert result["answers"]["q1"]["type"] == "choice"
+
+    engine = CloudDecisionEngine(api_key="key", base_url="https://example.invalid")
+    with pytest.raises(CloudDecisionError, match="either image or images") as raised:
+        engine.predict(
+            {"id": 1},
+            {"q1": {"type": "noul", "instructions": "?"}},
+            image={"url": "https://example.com/a.png"},
+            images=[{"url": "https://example.com/b.png"}],
+        )
+    assert raised.value.status == 400
+
+    with pytest.raises(CloudDecisionError, match="at most 16 images") as raised:
+        engine.predict(
+            {"id": 1},
+            {"q1": {"type": "noul", "instructions": "?"}},
+            images=[{"url": "https://example.com/%d.png" % i} for i in range(17)],
+        )
+    assert raised.value.status == 400
+
+
+def test_request_limits_are_rejected_before_network_io() -> None:
+    engine = CloudDecisionEngine(api_key="key", base_url="https://example.invalid")
+    questions = {
+        "q%d" % i: {"type": "noul", "instructions": "?"}
+        for i in range(17)
+    }
+    with pytest.raises(CloudDecisionError, match="at most 16 questions") as raised:
+        engine.predict({"id": 1}, questions)
+    assert raised.value.status == 400
+
+    with pytest.raises(CloudDecisionError, match="choice criteria") as raised:
+        engine.predict(
+            {"id": 1},
+            {"q": {"type": "choice", "instructions": "pick", "criteria": {}}},
+        )
+    assert raised.value.status == 400
 

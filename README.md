@@ -2,7 +2,7 @@
 
 A **CPU-first** runtime, benchmark harness, and fine-tuning loop for
 [Laya](https://huggingface.co/convaiinnovations/laya-typed-decisions) typed-decision checkpoints,
-plus a cloud backend for Qianwen Token Plan's `decision-model-preview`.
+plus cloud backends for Aliyun Model Studio and Qianwen Token Plan's decision model.
 
 Laya answers *typed questions* (`choice` / `score` / `noul`) about one piece of unstructured state
 in a single forward pass and returns calibrated probabilities. The upstream runtime targets a T4;
@@ -35,27 +35,44 @@ curl -s -X POST http://127.0.0.1:8077/decide -H "content-type: application/json"
 `deploy/serve.py` is the whole server: stdlib `http.server`, one lock, `GET /health` and
 `POST /decide`. No FastAPI, no service package, no YAML.
 
-## Cloud decision model (Qianwen Token Plan)
+## Cloud decision model (Aliyun Model Studio / Qianwen)
 
-The same server can delegate typed decisions to Qianwen's
-[`decision-model-preview`](https://platform.qianwenai.com/docs/token-plan/best-practices/decision-model).
-This is useful when you want the cloud model's accuracy without running a local checkpoint, or
-when you want to compare local and cloud answers on the same questions.
+The same server can delegate typed decisions to Aliyun Model Studio's
+[`decision-model`](https://help.aliyun.com/zh/model-studio/decision-model-api). This is useful
+when you want the cloud model's accuracy without running a local checkpoint, or when you want to
+compare local and cloud answers on the same questions. The older `decision-model-preview` is
+scheduled to go offline on 2026-12-14; `decision-model` is the stable default here.
+
+Model Studio endpoints are **workspace- and region-specific**:
+
+```
+https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone
+```
+
+Set the workspace id (and optionally the region) and start cloud-only — no torch import, no
+checkpoint download:
 
 ```powershell
-# Cloud-only: no torch import, no checkpoint download
-$env:LAYA_CLOUD_API_KEY = "sk-sp-..."   # Token Plan key
+$env:DASHSCOPE_API_KEY = "sk-..."       # Model Studio API key
+$env:LAYA_CLOUD_WORKSPACE = "ws-..."    # WorkspaceId from the Model Studio console
+$env:LAYA_CLOUD_REGION = "cn-beijing"   # optional; this is the default
 python deploy\serve.py --provider cloud --port 8077
 ```
 
-Or with explicit flags:
+Or pass explicit flags:
 
 ```powershell
 python deploy\serve.py --provider cloud `
-  --cloud-api-key $env:LAYA_CLOUD_API_KEY `
-  --cloud-model decision-model-preview `
+  --cloud-api-key $env:DASHSCOPE_API_KEY `
+  --cloud-workspace ws-... `
+  --cloud-region cn-beijing `
+  --cloud-model decision-model `
   --port 8077
 ```
+
+`--cloud-base-url` remains available for Token Plan or another compatible endpoint; do not
+combine it with `--cloud-workspace`. Supported Model Studio regions include `cn-beijing`,
+`ap-southeast-1`, `us-east-1`, `eu-central-1`, `ap-northeast-1`, and `cn-hongkong`.
 
 The request format is unchanged; add `"provider": "cloud"` to select the backend:
 
@@ -71,8 +88,23 @@ curl -s -X POST http://127.0.0.1:8077/decide -H "content-type: application/json"
 }'
 ```
 
-The response keeps the local shape (`model`, `answers`, `provider`) and adds the cloud `usage`
-object when the service returns one. `POST /systemone` and
+The cloud model also accepts images for the stable model. Pass either one `image` or an `images`
+array (not both); each entry is an object with a URL or a base64 data URL:
+
+```json
+{"image": {"url": "https://example.com/receipt.png"}}
+```
+
+Images are forwarded only to the cloud provider (a local request with images returns `400`).
+Per the Model Studio docs, a question may carry at most 4 images and a request at most 16; this
+adapter validates the 16-image request limit. A request may contain at most 16 questions,
+choice criteria must have 1–255 options, and score criteria must have 2–255 levels. The stable
+model's state context limit is 268,288 tokens (`decision-model-preview` was 65,536).
+
+The response keeps the local shape (`model`, `answers`, `provider`) and additionally preserves
+the cloud `usage`, `request_id`, and provider-reported `latency_ms` when present.
+`server_latency_ms` reports this server's wall-clock overhead for cloud calls; for local calls
+`latency_ms` is the measured wall-clock latency. `POST /systemone` and
 `POST /compatible-mode/v1/systemone` are aliases for clients that already use the cloud URL.
 
 To expose both backends from one process, run `--provider both` (this loads the local checkpoint
@@ -87,17 +119,19 @@ Cloud configuration environment variables:
 | variable | default | meaning |
 | --- | --- | --- |
 | `LAYA_PROVIDER` | `local` | `local`, `cloud`, or `both` |
-| `LAYA_CLOUD_API_KEY` | — | Token Plan key (`ANTHROPIC_AUTH_TOKEN` is also accepted) |
-| `LAYA_CLOUD_BASE_URL` | `https://token-plan.maas.qianwenaiapi.com` | API origin |
-| `LAYA_CLOUD_MODEL` | `decision-model-preview` | cloud model id |
+| `LAYA_CLOUD_API_KEY` | — | API key; `DASHSCOPE_API_KEY`, `ANTHROPIC_AUTH_TOKEN` are also accepted |
+| `LAYA_CLOUD_WORKSPACE` | — | Aliyun Model Studio `WorkspaceId`; builds the regional endpoint (`DASHSCOPE_WORKSPACE` is also accepted) |
+| `LAYA_CLOUD_REGION` | `cn-beijing` | Aliyun region used with the workspace |
+| `LAYA_CLOUD_BASE_URL` | `https://token-plan.maas.qianwenaiapi.com` | custom/Token Plan origin when no workspace is set |
+| `LAYA_CLOUD_MODEL` | `decision-model` | cloud model id (`decision-model-preview` is deprecated) |
 | `LAYA_CLOUD_TIMEOUT` | `30` | request timeout in seconds |
 
 The adapter uses only the Python standard library (`urllib`), so a cloud-only deployment does
 not need `torch`, `laya`, or a downloaded checkpoint. Requests are sent to
 `/compatible-mode/v1/systemone` with `Authorization: Bearer <key>`; an HTTP error from the cloud
 service is surfaced as `502`/`400` with the provider's `detail` message, and the key is never
-included in `/health`, logs, or error text. Per the Qianwen documentation, the decision model is
-currently available on Token Plan **personal** plans.
+included in `/health`, logs, or error text. Model availability and quotas follow your Model
+Studio account and region.
 
 ## Benchmark
 

@@ -3,7 +3,8 @@
 #   deploy\start.ps1                         # CPU, port 8077, checkpoint from the hub cache
 #   deploy\start.ps1 -Threads 4 -Port 9000   # fewer cores, another port
 #   deploy\start.ps1 -ModelDir D:\models\laya-typed-decisions
-#   deploy\start.ps1 -Provider cloud         # Qianwen decision-model-preview, no checkpoint
+#   deploy\start.ps1 -Provider cloud         # Aliyun/Qianwen decision-model, no checkpoint
+#   deploy\start.ps1 -Provider cloud -CloudWorkspace ws-... -CloudRegion cn-beijing
 #
 # There is no config file and no service wrapper to install: this script is the deployment.
 param(
@@ -15,6 +16,8 @@ param(
     [string]$Provider = $(if ($env:LAYA_PROVIDER) { $env:LAYA_PROVIDER } else { "local" }),
     [string]$CloudApiKey = $env:LAYA_CLOUD_API_KEY,
     [string]$CloudBaseUrl = $env:LAYA_CLOUD_BASE_URL,
+    [string]$CloudWorkspace = $env:LAYA_CLOUD_WORKSPACE,
+    [string]$CloudRegion = $env:LAYA_CLOUD_REGION,
     [string]$CloudModel = $env:LAYA_CLOUD_MODEL,
     [switch]$SkipInstall
 )
@@ -48,6 +51,8 @@ if ($Threads -gt 0) { $env:OMP_NUM_THREADS = "$Threads" }
 if (-not $ModelDir) { $ModelDir = "convaiinnovations/laya-typed-decisions" }
 if ($CloudApiKey) { $env:LAYA_CLOUD_API_KEY = $CloudApiKey }
 if ($CloudBaseUrl) { $env:LAYA_CLOUD_BASE_URL = $CloudBaseUrl }
+if ($CloudWorkspace) { $env:LAYA_CLOUD_WORKSPACE = $CloudWorkspace }
+if ($CloudRegion) { $env:LAYA_CLOUD_REGION = $CloudRegion }
 if ($CloudModel) { $env:LAYA_CLOUD_MODEL = $CloudModel }
 
 $serveArgs = @(
